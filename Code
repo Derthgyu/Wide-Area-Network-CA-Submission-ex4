@@ -1,0 +1,149 @@
+#include "ns3/applications-module.h"
+#include "ns3/core-module.h"
+#include "ns3/internet-module.h"
+#include "ns3/mobility-module.h"
+#include "ns3/network-module.h"
+#include "ns3/point-to-point-module.h"
+
+using namespace ns3;
+
+NS_LOG_COMPONENT_DEFINE("BGPWANSimulation");
+
+int
+main(int argc, char* argv[])
+{
+    // 0. Configuration de base
+    LogComponentEnable("UdpEchoClientApplication", LOG_LEVEL_INFO);
+    LogComponentEnable("Ipv4GlobalRouting", LOG_LEVEL_INFO);
+    Config::SetDefault("ns3::Ipv4L3Protocol::RouterSnoop", BooleanValue(true));
+
+    // 1. Création des nœuds
+    NodeContainer routers;
+    routers.Create(4);
+    Ptr<Node> R1 = routers.Get(0); // AS65001
+    Ptr<Node> R2 = routers.Get(1); // AS65001 - Router de bordure
+    Ptr<Node> R3 = routers.Get(2); // AS65002 - Router de bordure
+    Ptr<Node> R4 = routers.Get(3); // AS65002
+
+    // Nodes internes (Client/Server)
+    NodeContainer internalNodes;
+    internalNodes.Create(2);
+    Ptr<Node> N0 = internalNodes.Get(0); // Client sur AS65001
+    Ptr<Node> N1 = internalNodes.Get(1); // Serveur sur AS65002
+    
+    // 2. Configuration des liens Point-to-Point
+    PointToPointHelper p2p;
+    p2p.SetDeviceAttribute("DataRate", StringValue("10Mbps"));
+    p2p.SetChannelAttribute("Delay", StringValue("5ms"));
+
+    // Lien iBGP AS65001: R1 <-> R2 (Net 1: 10.1.1.0/24)
+    NodeContainer link1Nodes(R1, R2);
+    NetDeviceContainer link1Devices = p2p.Install(link1Nodes);
+
+    // Lien eBGP Inter-AS: R2 <-> R3 (Net 2: 10.1.2.0/24)
+    NodeContainer link2Nodes(R2, R3);
+    NetDeviceContainer link2Devices = p2p.Install(link2Nodes);
+
+    // Lien iBGP AS65002: R3 <-> R4 (Net 3: 10.1.3.0/24)
+    NodeContainer link3Nodes(R3, R4);
+    NetDeviceContainer link3Devices = p2p.Install(link3Nodes);
+
+    // Liens Internes (Client/Server)
+    // N0 <-> R1 (Net 4: 10.1.4.0/24)
+    NodeContainer link4Nodes(N0, R1);
+    NetDeviceContainer link4Devices = p2p.Install(link4Nodes);
+    // R4 <-> N1 (Net 5: 10.1.5.0/24)
+    NodeContainer link5Nodes(R4, N1);
+    NetDeviceContainer link5Devices = p2p.Install(link5Nodes);
+
+
+    // 3. Installation de la pile Internet sur tous les nœuds
+    InternetStackHelper stack;
+    stack.Install(routers);
+    stack.Install(internalNodes);
+
+
+    // 4. Attribution des adresses IP
+    Ipv4AddressHelper address;
+
+    address.SetBase("10.1.1.0", "255.255.255.0");
+    Ipv4InterfaceContainer interfaces1 = address.Assign(link1Devices); // R1: 10.1.1.1, R2: 10.1.1.2
+
+    address.SetBase("10.1.2.0", "255.255.255.0");
+    Ipv4InterfaceContainer interfaces2 = address.Assign(link2Devices); // R2: 10.1.2.1, R3: 10.1.2.2
+
+    address.SetBase("10.1.3.0", "255.255.255.0");
+    Ipv4InterfaceContainer interfaces3 = address.Assign(link3Devices); // R3: 10.1.3.1, R4: 10.1.3.2
+
+    address.SetBase("10.1.4.0", "255.255.255.0");
+    Ipv4InterfaceContainer interfaces4 = address.Assign(link4Devices); // N0: 10.1.4.1, R1: 10.1.4.2
+
+    address.SetBase("10.1.5.0", "255.255.255.0");
+    Ipv4InterfaceContainer interfaces5 = address.Assign(link5Devices); // R4: 10.1.5.1, N1: 10.1.5.2
+
+
+    // 5. Configuration du Routage Global (BGP simplifié)
+    Ipv4GlobalRoutingHelper::Set
+    RoutingHelper
+    (Ipv4GlobalRoutingHelper());
+
+    // Attribution des numéros d'AS (Question 1)
+    Ptr<Ipv4GlobalRouting> globalRouting;
+
+    // AS 65001
+    globalRouting = DynamicCast<Ipv4GlobalRouting>(R1->GetObject<Ipv4>()->GetRoutingProtocol());
+    globalRouting->Set
+    As
+    (65001);
+    globalRouting = DynamicCast<Ipv4GlobalRouting>(R2->GetObject<Ipv4>()->GetRoutingProtocol());
+    globalRouting->Set
+    As
+    (65001);
+    globalRouting = DynamicCast<Ipv4GlobalRouting>(N0->GetObject<Ipv4>()->GetRoutingProtocol());
+    globalRouting->Set
+    As
+    (65001); // Nœud interne
+
+    // AS 65002
+    globalRouting = DynamicCast<Ipv4GlobalRouting>(R3->GetObject<Ipv4>()->GetRoutingProtocol());
+    globalRouting->Set
+    As
+    (65002);
+    globalRouting = DynamicCast<Ipv4GlobalRouting>(R4->GetObject<Ipv4>()->GetRoutingProtocol());
+    globalRouting->Set
+    As
+    (65002);
+    globalRouting = DynamicCast<Ipv4GlobalRouting>(N1->GetObject<Ipv4>()->GetRoutingProtocol());
+    globalRouting->Set
+    As
+    (65002); // Nœud interne
+
+    // Lancer la découverte des routes
+    Ipv4GlobalRoutingHelper::PopulateRoutingTables();
+
+    // 6. Application de trafic (N0 -> N1)
+    uint16_t port = 9;
+    UdpEchoServerHelper echoServer(port);
+    ApplicationContainer serverApps = echoServer.Install(N1);
+    serverApps.Start(Seconds(1.0));
+    serverApps.Stop(Seconds(10.0));
+
+    UdpEchoClientHelper echoClient(interfaces5.GetAddress(1), port); // Cible N1 (10.1.5.2)
+    echoClient.SetAttribute("MaxPackets", UintegerValue(3));
+    echoClient.SetAttribute("Interval", TimeValue(Seconds(1.0)));
+
+    ApplicationContainer clientApps = echoClient.Install(N0);
+    clientApps.Start(Seconds(2.0));
+    clientApps.Stop(Seconds(10.0));
+
+    // Exécuter la simulation
+    Simulator::Stop(Seconds(11.0));
+    Simulator::Run();
+    Simulator::Destroy();
+
+    std::cout << "\n=== Simulation BGP Simplifiée Complète ===\n";
+    std::cout << "Le trafic de N0 (AS65001) vers N1 (AS65002) devrait être acheminé via R1 -> R2 -> R3 -> R4.\n";
+
+    return 0;
+}
+
